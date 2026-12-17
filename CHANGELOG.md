@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.2
+
+- Reduce memory use and speed up first and last frame extraction from native file-backed `VIDEO` inputs. Preserve trimming, cropping and rotation.
+
 ## 1.1.1
 
 - Preserve existing MP4 files when uploading a duplicate filename. Refresh cached frames when a file selected in `video` changes.

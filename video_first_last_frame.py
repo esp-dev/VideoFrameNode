@@ -9,11 +9,13 @@ from uuid import uuid4
 import numpy as np
 
 try:
-    from comfy_api.latest import Input
+    import av
+    from comfy_api import latest
 except ImportError:
-    VideoInput = ()
+    VideoInput = VideoFromFile = ()
 else:
-    VideoInput = getattr(Input, "Video", ())
+    VideoInput = getattr(latest.Input, "Video", ())
+    VideoFromFile = getattr(getattr(latest, "InputImpl", None), "VideoFromFile", ())
 
 if TYPE_CHECKING:
     import torch
@@ -108,6 +110,63 @@ def _read_first_last_frames(video_path: str) -> Tuple[np.ndarray, np.ndarray]:
                 "Could not read video frames. Install opencv-python (recommended) or imageio[ffmpeg]. "
                 f"Original error: {e}"
             )
+
+
+def _read_video_endpoints(video):
+    start, duration = video.get_active_trim_window()
+    with av.open(video.get_stream_source()) as container:
+        # Unindexed formats such as MPEG-TS can seek past the requested frame.
+        if not {"mp4", "matroska"}.intersection(container.format.name.split(",")):
+            return None
+        if not container.streams.video:
+            raise ValueError("The connected video contains no video stream")
+        stream = container.streams.video[0]
+        tick = stream.time_base
+        start_pts = int(start / tick)
+        end_pts = int((start + duration) / tick) if duration else None
+        if start_pts:
+            container.seek(start_pts, stream=stream)
+        frames = container.decode(stream)
+        first = next((f.pts for f in frames if f.pts >= start_pts), None)
+        if first is None or (end_pts is not None and first >= end_pts):
+            raise ValueError("The connected video contains no frames")
+
+        # Duration is only a seek hint. The trim end is exclusive, even for VFR.
+        stop = end_pts
+        if stop is None and stream.duration:
+            stop = (stream.start_time or 0) + stream.duration
+        if stop is None and container.duration:
+            stop = int(((container.start_time or 0) + container.duration) / av.time_base / tick)
+        last = first
+        if stop is not None and stop > first + 1:
+            container.seek(stop - 1, stream=stream)
+            frames = container.decode(stream)
+            last = None
+        for frame in frames:
+            if end_pts is not None and frame.pts >= end_pts:
+                break
+            if frame.pts >= first:
+                last = frame.pts
+        if last is None:
+            return None
+
+    # Let ComfyUI handle color, orientation and cropping for just one tick per frame.
+    crop = video.get_active_crop_rect()
+
+    def read_frame(pts):
+        # Stay inside the tick when ComfyUI converts seconds back to integer PTS.
+        clip = VideoFromFile(
+            video.get_stream_source(),
+            start_time=float((pts + 0.5) * tick),
+            duration=float(tick), crop=crop,
+        )
+        return clip.get_components().images
+
+    first_image = read_frame(first)
+    last_image = read_frame(last) if last != first else first_image.clone()
+    if len(first_image) != 1 or len(last_image) != 1:
+        return None
+    return first_image, last_image
 
 
 def _resolve_video_path(video: str) -> str:
@@ -365,6 +424,13 @@ class VideoFirstLastFrame:
 
     def load(self, video: str, video_in=None):
         if isinstance(video_in, VideoInput):
+            if isinstance(video_in, VideoFromFile) and hasattr(video_in, "get_active_crop_rect"):
+                try:
+                    endpoints = _read_video_endpoints(video_in)
+                except av.error.FFmpegError:
+                    endpoints = None
+                if endpoints is not None:
+                    return endpoints
             images = video_in.get_components().images
             if len(images) == 0:
                 raise ValueError("The connected video contains no frames")
